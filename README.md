@@ -72,7 +72,7 @@ node .games-service/scripts/check-game-versions.ts --base origin/main --fix
 | `games/four-in-a-row/how-to-play.md` | In-phone rules for players |
 | `games/four-in-a-row/assets/cover.jpg` | Custom cover illustration (< 200 KB) |
 | `games/four-in-a-row/assets/board.svg` | Rules illustration |
-| `tests/` | Vitest suite: rules, AI, exact replay, real Table Host, and bundle/naming validation |
+| `tests/` | Vitest suite: rules, AI, exact replay, board & phone UI (`board.test.ts`), real Table Host, and bundle/naming validation |
 | `docs/guide-feedback.md` | Notes on unclear or missing details in the Game Table developer guide |
 
 ## License

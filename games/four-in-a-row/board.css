@@ -58,7 +58,7 @@
   inset: 0;
   transform-origin: 960px 540px;
   @media (prefers-reduced-motion: no-preference) {
-    transition: transform 0.68s cubic-bezier(0.35, 0, 0.2, 1);
+    transition: transform 0.46s cubic-bezier(0.35, 0, 0.2, 1);
   }
 }
 

@@ -219,19 +219,25 @@ export function mount(root, ctx = {}) {
   const discEls = new Map();
   let lastAnimatedMoveId = 0;
 
-  // Orientation & pacing timers
+  // Orientation, win-reveal & pacing timers
   let displayedEdge = "south";
   let initializedEdge = false;
   let turnTimer = null;
+  let turnUnlockTimer = null;
   let scheduledTurnEdge = null;
+  let turnBusy = false; // true ONLY while turning 180deg between two opposite local humans
+  let revealTimer = null;
+  let revealDeferred = false; // hides winning rings / winner text until the winning disc lands
   let idleTimer = null;
   let idleResolvers = [];
   let dropAnimating = false;
   let fullShakeTimer = null;
+  let lastFullSoundAt = -Infinity;
 
-  // Touch & slide pointer state
-  let activePointerId = null;
+  // Touch & slide pointer state (tracks held finger even if placed slightly before turn arrives)
+  let heldPointer = null; // { id, clientX, clientY }
   let aimCol = null;
+  let lastTouchCol = null;
   let pendingDrop = false;
 
   function clearIdleWait() {
@@ -272,7 +278,7 @@ export function mount(root, ctx = {}) {
   function canInteract() {
     if (!view || !info || !ctx.act) return false;
     if (view.phase !== "playing" || view.over) return false;
-    if (pendingDrop || dropAnimating) return false;
+    if (pendingDrop || turnBusy) return false;
     return (info.controlSeats ?? []).includes(view.turn);
   }
 
@@ -289,7 +295,11 @@ export function mount(root, ctx = {}) {
     fullBadgeEl.classList.remove("shake");
     void fullBadgeEl.offsetWidth;
     fullBadgeEl.classList.add("shake");
-    playSound(info, "fiar-full", fullColSound);
+    const now = performance.now();
+    if (now - lastFullSoundAt >= 350) {
+      lastFullSoundAt = now;
+      playSound(info, "fiar-full", fullColSound);
+    }
     if (fullShakeTimer !== null) clearTimeout(fullShakeTimer);
     fullShakeTimer = setTimeout(() => {
       fullBadgeEl.hidden = true;
@@ -326,6 +336,21 @@ export function mount(root, ctx = {}) {
     ghostEl.hidden = false;
   }
 
+  /** Activate aiming for a finger that was already resting on the board when the turn arrived. */
+  function wakeHeldPointer() {
+    if (!heldPointer || !canInteract()) return;
+    const hit = pointerToColumn(heldPointer);
+    if (!hit.inBounds) {
+      lastTouchCol = null;
+      clearAim();
+      return;
+    }
+    if (hit.col !== lastTouchCol || (aimCol === null && dropRowOf(view.board, hit.col) >= 0)) {
+      lastTouchCol = hit.col;
+      showAimAt(hit.col);
+    }
+  }
+
   /** Map a screen pointer event into local grid coordinates (handles 0deg, 180deg, CSS scale, and remote boards). */
   function pointerToColumn(e) {
     const rect = gridRef.getBoundingClientRect();
@@ -344,37 +369,47 @@ export function mount(root, ctx = {}) {
   }
 
   hitEl.addEventListener("pointerdown", (e) => {
-    if (e.button > 0 || activePointerId !== null) return;
-    if (!canInteract()) return;
-    const hit = pointerToColumn(e);
-    if (!hit.inBounds) return;
-    activePointerId = e.pointerId;
+    if (e.button > 0 || heldPointer !== null) return;
+    if (!view || view.over || view.phase !== "playing") return;
+    heldPointer = { id: e.pointerId, clientX: e.clientX, clientY: e.clientY };
     try {
       hitEl.setPointerCapture?.(e.pointerId);
     } catch {}
+    // When it is not a player's turn yet, touching does nothing visibly — but we remember the held finger
+    // so aiming activates immediately when the turn arrives without needing to lift and re-touch.
+    if (!canInteract()) return;
+    const hit = pointerToColumn(e);
+    if (!hit.inBounds) return;
+    lastTouchCol = hit.col;
     showAimAt(hit.col);
   });
 
   hitEl.addEventListener("pointermove", (e) => {
-    if (activePointerId !== e.pointerId) return;
+    if (!heldPointer || heldPointer.id !== e.pointerId) return;
+    heldPointer.clientX = e.clientX;
+    heldPointer.clientY = e.clientY;
     if (!canInteract()) {
-      activePointerId = null;
+      lastTouchCol = null;
       clearAim();
       return;
     }
     const hit = pointerToColumn(e);
     if (!hit.inBounds) {
+      lastTouchCol = null;
       clearAim();
       return;
     }
-    if (hit.col !== aimCol) {
+    // Only re-evaluate when crossing into a DIFFERENT column — prevents full-column stutter/sound spam
+    if (hit.col !== lastTouchCol) {
+      lastTouchCol = hit.col;
       showAimAt(hit.col);
     }
   });
 
   function finishPointer(e, commit) {
-    if (activePointerId !== e.pointerId) return;
-    activePointerId = null;
+    if (!heldPointer || heldPointer.id !== e.pointerId) return;
+    heldPointer = null;
+    lastTouchCol = null;
     try {
       hitEl.releasePointerCapture?.(e.pointerId);
     } catch {}
@@ -485,8 +520,8 @@ export function mount(root, ctx = {}) {
     return dropPhys;
   }
 
-  function syncWinRings(v) {
-    const winCells = v.winCells ?? [];
+  function syncWinRings(v, show) {
+    const winCells = show ? (v.winCells ?? []) : [];
     if (winCells.length === 0) {
       winsLayer.innerHTML = "";
       return;
@@ -503,15 +538,114 @@ export function mount(root, ctx = {}) {
       .join("");
   }
 
+  /** Draw status panel, score plaque, Next button, and seat plates (respecting deferred win reveal while the winning disc is still falling). */
+  function renderChrome(v, i, look, revealEnd) {
+    syncWinRings(v, revealEnd);
+
+    const emblemEl = box.querySelector(".fiar-status-emblem");
+    const turnEl = box.querySelector(".fiar-turn");
+    const subEl = box.querySelector(".fiar-sub");
+    const nameColor = (col) => (look.table === "linen" ? "var(--table-ink)" : col);
+
+    const showOver = v.over && revealEnd;
+    const showBetween = v.phase === "between" && revealEnd;
+
+    if (showOver) {
+      if (v.winner !== null) {
+        const wCol = playerColor(i, v.winner);
+        emblemEl.innerHTML = discSvg(wCol, emblemOf(v, v.winner), look.discs, `st-win-${look.discs}`);
+        turnEl.innerHTML = `<span style="color:${nameColor(wCol)}">${esc(v.winnerName)}</span> wins!`;
+        subEl.textContent = v.games > 1 ? "Match complete" : "Four in a row";
+      } else {
+        emblemEl.innerHTML = `<span class="fiar-draw-mark">4</span>`;
+        turnEl.textContent = "Draw";
+        subEl.textContent = "Evenly matched";
+      }
+    } else if (showBetween) {
+      if (v.gameWinner !== null) {
+        const gwCol = playerColor(i, v.gameWinner);
+        emblemEl.innerHTML = discSvg(gwCol, emblemOf(v, v.gameWinner), look.discs, `st-gw-${look.discs}`);
+        turnEl.innerHTML = `<span style="color:${nameColor(gwCol)}">${esc(v.gameWinnerName)}</span> wins game ${v.gameNum}`;
+        subEl.textContent = "Four in a row";
+      } else {
+        emblemEl.innerHTML = `<span class="fiar-draw-mark">=</span>`;
+        turnEl.textContent = `Game ${v.gameNum} tied`;
+        subEl.textContent = "Full grid";
+      }
+    } else {
+      // While the winning/final disc is still falling, show the player who just dropped
+      const activeSeat = !revealEnd && (v.over || v.phase === "between") ? (v.lastMove?.seat ?? v.turn) : v.turn;
+      const activeName = v.players.find((p) => p.seat === activeSeat)?.name ?? v.turnName;
+      const tCol = playerColor(i, activeSeat);
+      emblemEl.innerHTML = discSvg(tCol, emblemOf(v, activeSeat), look.discs, `st-turn-${activeSeat}-${look.discs}`);
+      turnEl.innerHTML = `<span style="color:${nameColor(tCol)}">${esc(activeName)}</span>`;
+      const activePlayer = i.players?.find((p) => p.seat === activeSeat);
+      subEl.textContent = !revealEnd && (v.over || v.phase === "between") ? "" : activePlayer?.kind === "ai" ? "Thinking…" : "Your turn";
+    }
+
+    // Score plaque (subtract 1 from the gameWinner while their winning disc is still falling so score doesn't spoil early)
+    const pendingWinSeat = !revealEnd && (v.over || v.phase === "between") ? v.gameWinner : null;
+    box.querySelector(".fiar-game-label").textContent = v.games > 1 ? `Game ${v.gameNum} of ${v.games}` : "Match";
+    box.querySelector(".fiar-scores").innerHTML = v.players
+      .map((p) => {
+        const col = playerColor(i, p.seat);
+        const isTurn = !showOver && !showBetween && v.phase === "playing" && v.turn === p.seat;
+        const shownScore = p.seat === pendingWinSeat ? Math.max(0, p.score - 1) : p.score;
+        return `<div class="fiar-score-row ${isTurn ? "active" : ""}" style="--pcolor:${col}">
+          <span class="fiar-s-disc">${discSvg(col, p.emblem, look.discs, `sc-${p.seat}-${look.discs}`)}</span>
+          <span class="fiar-s-name">${esc(p.name)}</span>
+          ${v.games > 1 ? `<span class="fiar-s-val">${shownScore}</span>` : ""}
+        </div>`;
+      })
+      .join("");
+
+    const drawsEl = box.querySelector(".fiar-draws");
+    const shownDraws = !revealEnd && (v.over || v.phase === "between") && v.gameWinner === null ? Math.max(0, v.draws - 1) : v.draws;
+    if (v.games > 1 && shownDraws > 0) {
+      drawsEl.hidden = false;
+      drawsEl.textContent = `${shownDraws} ${shownDraws === 1 ? "draw" : "draws"}`;
+    } else {
+      drawsEl.hidden = true;
+    }
+
+    nextBtn.hidden = !(showBetween && i.boardControl && !!ctx.skipTimer);
+    nextBtn.disabled = false;
+
+    const lastMoveEl = box.querySelector(".fiar-last-move");
+    const latest = Array.isArray(v.recentMoves) ? v.recentMoves.find((m) => !m.meta) : null;
+    if (latest) {
+      const c = playerColor(i, latest.seat ?? 0);
+      lastMoveEl.innerHTML = `<span class="fiar-move-dot" style="background:${c}"></span><span>${esc(latest.name ?? "?")} · Col ${(latest.col ?? 0) + 1}${latest.auto ? " (auto)" : ""}</span>`;
+      lastMoveEl.hidden = false;
+    } else {
+      lastMoveEl.innerHTML = "";
+      lastMoveEl.hidden = true;
+    }
+
+    const activeSeat = showOver ? v.winner : showBetween ? v.gameWinner : v.turn;
+    seatPlates(
+      root,
+      i,
+      (seat) => {
+        const p = v.players.find((x) => x.seat === seat);
+        if (!p) return "";
+        const badge = showOver && v.winner === seat ? `<span class="fiar-winner-badge">${TROPHY_SVG}Winner</span>` : "";
+        const shownScore = seat === pendingWinSeat ? Math.max(0, p.score - 1) : p.score;
+        const scoreTxt = v.games > 1 ? `${shownScore} ${shownScore === 1 ? "win" : "wins"}` : "";
+        const turnTxt = !v.over && v.phase === "playing" && seat === v.turn ? "Your turn" : "";
+        const symbolTxt = p.emblem === "star" ? "✦" : "◎";
+        const parts = [symbolTxt, scoreTxt, turnTxt].filter(Boolean);
+        return `${badge}${parts.join(" · ")}`;
+      },
+      { active: activeSeat },
+    );
+  }
+
   return {
     update(v, events, i) {
       view = v;
       info = i;
       pendingDrop = false;
-      if (!canInteract()) {
-        activePointerId = null;
-        clearAim();
-      }
 
       const look = resolveLooks(i.prefs);
       currentLook = look;
@@ -525,15 +659,32 @@ export function mount(root, ctx = {}) {
 
       // Sync discs & trigger gravity drop animation if a disc just dropped
       const dropPhys = syncDiscs(v, i, look, dropped);
-      syncWinRings(v);
 
-      // Sounds
+      // Defer win/draw reveal until the winning disc physically strikes its resting spot!
+      if (v.phase === "playing") {
+        if (revealTimer !== null) {
+          clearTimeout(revealTimer);
+          revealTimer = null;
+        }
+        revealDeferred = false;
+      } else if (dropPhys && (ended || v.over || v.phase === "between")) {
+        if (revealTimer !== null) clearTimeout(revealTimer);
+        revealDeferred = true;
+        const revealAt = dropPhys.tFall + 35;
+        revealTimer = setTimeout(() => {
+          revealTimer = null;
+          revealDeferred = false;
+          if (view && info) renderChrome(view, info, currentLook, true);
+        }, revealAt);
+      }
+
+      // Sounds (win/draw sound synchronized right when the winning disc lands)
       if (dropped) {
         const phys = dropPhys ?? computeDropPhysics(dropped.row);
         playSound(i, "fiar-drop", dropSound(phys, look));
       }
       if (ended) {
-        const delay = dropPhys ? dropPhys.tFall + 120 : 80;
+        const delay = dropPhys ? dropPhys.tFall + 35 : 40;
         setTimeout(() => {
           if (ended.winner !== null) playSound(i, "fiar-win", winSound);
           else playSound(i, "fiar-draw", drawSound);
@@ -541,22 +692,35 @@ export function mount(root, ctx = {}) {
       }
 
       // Orientation: keep facing steady while a disc falls, then smoothly turn to next player.
-      // Empty-event updates (e.g. lobby/prefs sync) must NOT cancel a pending post-drop turn to the same edge.
+      // Only block input (`turnBusy`) during an actual 180deg flip; against AI or with autoTurn off, input stays instant!
       const desiredEdge = targetFacingEdge(v, i, look.autoTurn);
 
       if (!initializedEdge) {
         initializedEdge = true;
+        turnBusy = false;
         applyEdge(desiredEdge, false);
       } else if (dropPhys && desiredEdge !== displayedEdge) {
         if (turnTimer !== null) clearTimeout(turnTimer);
+        if (turnUnlockTimer !== null) clearTimeout(turnUnlockTimer);
         scheduledTurnEdge = desiredEdge;
-        const waitBeforeTurn = dropPhys.total + 120;
-        const turnDuration = prefersReducedMotion() ? 0 : 700;
+        turnBusy = true;
+        const waitBeforeTurn = dropPhys.tFall + 60;
+        const turnDuration = prefersReducedMotion() ? 0 : 460;
         holdIdle(waitBeforeTurn + turnDuration);
         turnTimer = setTimeout(() => {
           turnTimer = null;
           scheduledTurnEdge = null;
           applyEdge(desiredEdge, true);
+          if (turnDuration === 0) {
+            turnBusy = false;
+            wakeHeldPointer();
+          } else {
+            turnUnlockTimer = setTimeout(() => {
+              turnUnlockTimer = null;
+              turnBusy = false;
+              wakeHeldPointer();
+            }, turnDuration);
+          }
         }, waitBeforeTurn);
       } else if (turnTimer !== null && scheduledTurnEdge === desiredEdge) {
         // Keep the scheduled post-drop turn running undisturbed
@@ -567,104 +731,35 @@ export function mount(root, ctx = {}) {
           scheduledTurnEdge = null;
         }
         if (desiredEdge !== displayedEdge) {
+          if (turnUnlockTimer !== null) clearTimeout(turnUnlockTimer);
+          const turnDuration = prefersReducedMotion() ? 0 : 460;
           applyEdge(desiredEdge, true);
-          if (!dropPhys) holdIdle(prefersReducedMotion() ? 0 : 680);
+          if (turnDuration > 0) {
+            turnBusy = true;
+            if (!dropPhys) holdIdle(turnDuration);
+            turnUnlockTimer = setTimeout(() => {
+              turnUnlockTimer = null;
+              turnBusy = false;
+              wakeHeldPointer();
+            }, turnDuration);
+          } else {
+            turnBusy = false;
+          }
         }
         if (dropPhys) {
-          holdIdle(dropPhys.total + (ended ? 240 : 90));
+          holdIdle(dropPhys.total + (ended ? 220 : 60));
         }
       }
 
-      // Left minimal status panel (faces the same edge as the playing field)
-      // On light tabletops (linen), use high-contrast espresso ink for the name so yellow/light player colors stay crisp.
-      const emblemEl = box.querySelector(".fiar-status-emblem");
-      const turnEl = box.querySelector(".fiar-turn");
-      const subEl = box.querySelector(".fiar-sub");
-      const nameColor = (col) => (look.table === "linen" ? "var(--table-ink)" : col);
+      renderChrome(v, i, look, !revealDeferred);
 
-      if (v.over) {
-        if (v.winner !== null) {
-          const wCol = playerColor(i, v.winner);
-          emblemEl.innerHTML = discSvg(wCol, emblemOf(v, v.winner), look.discs, `st-win-${look.discs}`);
-          turnEl.innerHTML = `<span style="color:${nameColor(wCol)}">${esc(v.winnerName)}</span> wins!`;
-          subEl.textContent = v.games > 1 ? `Match complete` : `Four in a row`;
-        } else {
-          emblemEl.innerHTML = `<span class="fiar-draw-mark">4</span>`;
-          turnEl.textContent = "Draw";
-          subEl.textContent = "Evenly matched";
-        }
-      } else if (v.phase === "between") {
-        if (v.gameWinner !== null) {
-          const gwCol = playerColor(i, v.gameWinner);
-          emblemEl.innerHTML = discSvg(gwCol, emblemOf(v, v.gameWinner), look.discs, `st-gw-${look.discs}`);
-          turnEl.innerHTML = `<span style="color:${nameColor(gwCol)}">${esc(v.gameWinnerName)}</span> wins game ${v.gameNum}`;
-          subEl.textContent = "Four in a row";
-        } else {
-          emblemEl.innerHTML = `<span class="fiar-draw-mark">=</span>`;
-          turnEl.textContent = `Game ${v.gameNum} tied`;
-          subEl.textContent = "Full grid";
-        }
-      } else {
-        const tCol = playerColor(i, v.turn);
-        emblemEl.innerHTML = discSvg(tCol, emblemOf(v, v.turn), look.discs, `st-turn-${v.turn}-${look.discs}`);
-        turnEl.innerHTML = `<span style="color:${nameColor(tCol)}">${esc(v.turnName)}</span>`;
-        const activePlayer = i.players?.find((p) => p.seat === v.turn);
-        subEl.textContent = activePlayer?.kind === "ai" ? "Thinking…" : "Your turn";
+      // Update touch state: clear aim if it's no longer our turn, or immediately wake an already-down finger!
+      if (!canInteract()) {
+        lastTouchCol = null;
+        clearAim();
+      } else if (heldPointer) {
+        wakeHeldPointer();
       }
-
-      // Right minimal score & move panel
-      box.querySelector(".fiar-game-label").textContent = v.games > 1 ? `Game ${v.gameNum} of ${v.games}` : "Match";
-      box.querySelector(".fiar-scores").innerHTML = v.players
-        .map((p) => {
-          const col = playerColor(i, p.seat);
-          const isTurn = !v.over && v.phase === "playing" && v.turn === p.seat;
-          return `<div class="fiar-score-row ${isTurn ? "active" : ""}" style="--pcolor:${col}">
-            <span class="fiar-s-disc">${discSvg(col, p.emblem, look.discs, `sc-${p.seat}-${look.discs}`)}</span>
-            <span class="fiar-s-name">${esc(p.name)}</span>
-            ${v.games > 1 ? `<span class="fiar-s-val">${p.score}</span>` : ""}
-          </div>`;
-        })
-        .join("");
-
-      const drawsEl = box.querySelector(".fiar-draws");
-      if (v.games > 1 && v.draws > 0) {
-        drawsEl.hidden = false;
-        drawsEl.textContent = `${v.draws} ${v.draws === 1 ? "draw" : "draws"}`;
-      } else {
-        drawsEl.hidden = true;
-      }
-
-      nextBtn.hidden = !(v.phase === "between" && i.boardControl && !!ctx.skipTimer);
-      nextBtn.disabled = false;
-
-      const lastMoveEl = box.querySelector(".fiar-last-move");
-      const latest = Array.isArray(v.recentMoves) ? v.recentMoves.find((m) => !m.meta) : null;
-      if (latest) {
-        const c = playerColor(i, latest.seat ?? 0);
-        lastMoveEl.innerHTML = `<span class="fiar-move-dot" style="background:${c}"></span><span>${esc(latest.name ?? "?")} · Col ${(latest.col ?? 0) + 1}${latest.auto ? " (auto)" : ""}</span>`;
-        lastMoveEl.hidden = false;
-      } else {
-        lastMoveEl.innerHTML = "";
-        lastMoveEl.hidden = true;
-      }
-
-      // Standard seat plates around the edges + gold Winner badge (section 9)
-      const activeSeat = v.over ? v.winner : v.phase === "between" ? v.gameWinner : v.turn;
-      seatPlates(
-        root,
-        i,
-        (seat) => {
-          const p = v.players.find((x) => x.seat === seat);
-          if (!p) return "";
-          const badge = v.over && v.winner === seat ? `<span class="fiar-winner-badge">${TROPHY_SVG}Winner</span>` : "";
-          const scoreTxt = v.games > 1 ? `${p.score} ${p.score === 1 ? "win" : "wins"}` : "";
-          const turnTxt = !v.over && v.phase === "playing" && seat === v.turn ? "Your turn" : "";
-          const symbolTxt = p.emblem === "star" ? "✦" : "◎";
-          const parts = [symbolTxt, scoreTxt, turnTxt].filter(Boolean);
-          return `${badge}${parts.join(" · ")}`;
-        },
-        { active: activeSeat },
-      );
     },
 
     whenIdle() {
@@ -709,6 +804,8 @@ export function mount(root, ctx = {}) {
     destroy() {
       clearInterval(tick);
       if (turnTimer !== null) clearTimeout(turnTimer);
+      if (turnUnlockTimer !== null) clearTimeout(turnUnlockTimer);
+      if (revealTimer !== null) clearTimeout(revealTimer);
       if (fullShakeTimer !== null) clearTimeout(fullShakeTimer);
       clearIdleWait();
     },

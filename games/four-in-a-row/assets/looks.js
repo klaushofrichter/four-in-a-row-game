@@ -201,11 +201,21 @@ export function frontPlateSvg(field = "walnut", dims = { w: 728, h: 636, padX: 2
   const holes = [];
   const rims = [];
   const slots = [];
+  const colLabels = [];
+  const showNums = w >= 400;
+  const numInk = field === "metal" ? "#0d1c30" : field === "glass" ? "#162b38" : field === "porcelain" ? "#2e200a" : "#241205";
+  const numY = h - Math.round(baseH * 0.44);
 
   for (let c = 0; c < COLS; c++) {
     const sx = padX + c * pitch + pitch * 0.14;
     const sw = pitch * 0.72;
     slots.push(`<rect x="${sx.toFixed(1)}" y="2" width="${sw.toFixed(1)}" height="${Math.max(4, Math.round(padTop * 0.28))}" rx="3" fill="rgba(0,0,0,0.42)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>`);
+    if (showNums) {
+      const nx = (padX + (c + 0.5) * pitch).toFixed(1);
+      colLabels.push(
+        `<text x="${nx}" y="${numY}" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, Menlo, sans-serif" font-size="14" font-weight="700" fill="${numInk}" opacity="0.82">${c + 1}</text>`,
+      );
+    }
   }
 
   for (let r = 0; r < ROWS; r++) {
@@ -364,6 +374,7 @@ export function frontPlateSvg(field = "walnut", dims = { w: 728, h: 636, padX: 2
     ${rims.join("")}
     ${slots.join("")}
     ${details}
+    ${colLabels.join("")}
   </svg>`;
 }
 

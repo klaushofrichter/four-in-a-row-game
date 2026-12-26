@@ -9,6 +9,7 @@ export default defineConfig({
       { find: /^@game-table\/sdk\/cards$/, replacement: sdk("cards.ts") },
       { find: /^@game-table\/sdk$/, replacement: sdk("index.ts") },
       { find: /^\/shared\//, replacement: fileURLToPath(new URL("./.games-service/apps/table-host/public/shared/", import.meta.url)) },
+      { find: /^\/games\/four-in-a-row\//, replacement: fileURLToPath(new URL("./games/four-in-a-row/", import.meta.url)) },
     ],
   },
   server: { fs: { allow: ["."] } },
