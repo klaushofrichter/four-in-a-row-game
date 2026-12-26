@@ -388,29 +388,31 @@ export function miniFieldHtml(board, winCells, seatColorFn, emblemFn, look, uid 
   const winSet = new Set(winCells ?? []);
   const discLayers = [];
   const winRings = [];
+  const pctX = (v) => `${((v / dims.w) * 100).toFixed(3)}%`;
+  const pctY = (v) => `${((v / dims.h) * 100).toFixed(3)}%`;
 
   for (let r = 0; r < ROWS; r++) {
     for (let c = 0; c < COLS; c++) {
       const idx = r * COLS + c;
       const seat = board?.[idx];
       if (seat === null || seat === undefined) continue;
-      const left = (dims.padX + c * dims.pitch + (dims.pitch - dims.holeR * 2.15) / 2).toFixed(1);
-      const top = (dims.padTop + r * dims.pitch + (dims.pitch - dims.holeR * 2.15) / 2).toFixed(1);
-      const size = (dims.holeR * 2.15).toFixed(1);
+      const size = dims.holeR * 2.15;
+      const left = dims.padX + c * dims.pitch + (dims.pitch - size) / 2;
+      const top = dims.padTop + r * dims.pitch + (dims.pitch - size) / 2;
       discLayers.push(
-        `<div class="fmd-disc" style="left:${left}px;top:${top}px;width:${size}px;height:${size}px">${discSvg(seatColorFn(seat), emblemFn(seat), discs, `${uid}-${idx}`)}</div>`,
+        `<div class="fmd-disc" style="left:${pctX(left)};top:${pctY(top)};width:${pctX(size)};height:${pctY(size)}">${discSvg(seatColorFn(seat), emblemFn(seat), discs, `${uid}-${idx}`)}</div>`,
       );
       if (winSet.has(idx)) {
-        const rl = (dims.padX + c * dims.pitch + dims.pitch / 2 - dims.holeR - 2).toFixed(1);
-        const rt = (dims.padTop + r * dims.pitch + dims.pitch / 2 - dims.holeR - 2).toFixed(1);
-        const rs = ((dims.holeR + 2) * 2).toFixed(1);
-        winRings.push(`<div class="fmd-win" style="left:${rl}px;top:${rt}px;width:${rs}px;height:${rs}px"></div>`);
+        const rs = (dims.holeR + 2) * 2;
+        const rl = dims.padX + c * dims.pitch + dims.pitch / 2 - dims.holeR - 2;
+        const rt = dims.padTop + r * dims.pitch + dims.pitch / 2 - dims.holeR - 2;
+        winRings.push(`<div class="fmd-win" style="left:${pctX(rl)};top:${pctY(rt)};width:${pctX(rs)};height:${pctY(rs)}"></div>`);
       }
     }
   }
 
   return `<div class="fmd-stage" data-table="${table}" data-field="${field}">
-    <div class="fmd-cabinet" style="width:${dims.w}px;height:${dims.h}px">
+    <div class="fmd-cabinet">
       <div class="fmd-back"></div>
       <div class="fmd-discs">${discLayers.join("")}</div>
       <div class="fmd-front">${frontPlateSvg(field, dims, `${uid}-fp`)}</div>
